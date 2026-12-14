@@ -18,6 +18,19 @@
    會再多出一則只改寫前言的回應，反而難讀。
    進度報告也可能記錄成 thinking 區塊（thinkingDisplay 為 updates）。
 wrap_up 也以 PreToolUse hook 用同一套規則擋下，在框顯示到畫面前就退回。
+
+提問類工具（AskUserQuestion、ExitPlanMode）會停下來等使用者回答，回合不會結束，
+Stop hook 要等使用者回答完、整個工作做完才會執行，到那時已經太晚。
+所以以 PreToolUse hook 在呼叫前檢查：這次呼叫前面寫給使用者的說明，以及問題、選項與計畫本身。
+不合格就拒絕呼叫，要求先改寫成繁體中文再問。連續第二次呼叫就放行，避免無限迴圈；
+被拒絕過的那段說明，Stop 時也不再重複退回。
+
+同一則回應常拆成多筆項目寫入 transcript（例如說明、語音工具、提問），
+所以說明以回應（message.id）為單位收集，中間夾著別的工具也算是這次提問的說明。
+
+PostToolUse hook 在每次工具呼叫後，檢查這次呼叫前面的說明（包括單行前言）。
+不合格時不退回，只以 additionalContext 提醒之後改用繁體中文，避免長回合一路用英文寫下去。
+這兩個檢查只讀 transcript 的尾端，長 session 也不會每次重讀整個檔案。
 最終回答同時看 hook 輸入的 last_assistant_message，transcript 寫入延遲也不會漏掉。
 那裡只有最後一則回應，所以 transcript 的判定也保留，兩邊都看。
 
@@ -79,6 +92,14 @@ CHECK_JAPANESE = env_flag("CHINESE_GUARD_CHECK_JAPANESE", "1")
 CHECK_SIMPLIFIED = env_flag("CHINESE_GUARD_CHECK_SIMPLIFIED", "1")
 # 是否檢查「下一步」框（wrap_up）；其他工具的參數一律不檢查
 CHECK_WRAP_UP = env_flag("CHINESE_GUARD_CHECK_WRAP_UP", "1")
+# 是否在提問類工具呼叫前檢查前面的說明與問題內容
+CHECK_QUESTION = env_flag("CHINESE_GUARD_CHECK_QUESTION", "1")
+# 是否在工具呼叫後提醒前面的說明不是繁體中文
+REMIND = env_flag("CHINESE_GUARD_REMIND", "1")
+# 從 transcript 尾端讀取的位元組數；前文更長時會自動往前多讀
+TAIL_BYTES = env_number("CHINESE_GUARD_TAIL_BYTES", "524288")
+# 工具呼叫後提醒時，找不到這次呼叫的話最多等幾秒（實測 PostToolUse 時通常已寫入，這是保險）
+REMIND_WAIT = env_number("CHINESE_GUARD_REMIND_WAIT", "0.5", float)
 # 等待最終回答寫入 transcript 的上限（秒）
 WAIT_SECONDS = env_number("CHINESE_GUARD_WAIT", "3", float)
 # 設為 1 就什麼都不做
@@ -139,6 +160,32 @@ WRAP_UP_REASON = (
   "「下一步」框（recap、ask、按鈕文字）會直接顯示給使用者，但不是繁體中文：{label}。"
   + RULE +
   "請把框裡的文字改寫成繁體中文（台灣用詞）後再呼叫一次。"
+  + TOOL_RULE
+)
+
+
+# 呼叫前檢查前文與內容的提問類工具：會停下來等使用者，使用者是看著前面的說明回答的
+QUESTION_TOOLS = ("AskUserQuestion", "ExitPlanMode")
+
+# 標在提問檢查的退回訊息開頭；Stop 檢查時用來認出已經退回過的提問
+GUARD_MARK = "（chinese-guard）"
+
+QUESTION_REASON = (
+  GUARD_MARK + "使用者會看著這些文字回答，但其中有不是繁體中文的部分：\n"
+  "{quoted}\n"
+  + RULE +
+  "請先把列出的說明從頭到尾完整改寫成繁體中文（台灣用詞）重新寫出，"
+  "問題、選項與計畫也改用繁體中文，再呼叫一次。"
+  "不要寫藉口或解釋原因。"
+  + TOOL_RULE
+)
+
+REMIND_REASON = (
+  "剛才寫給使用者的說明不是繁體中文：\n"
+  "{quoted}\n"
+  + RULE +
+  "這段已經送出，不必重寫；從現在起，寫給使用者的本文（包括工具呼叫前的一句說明與進度報告）"
+  "都改用繁體中文（台灣用詞）。"
   + TOOL_RULE
 )
 
@@ -214,6 +261,23 @@ def wrap_up_text(tool_input):
   return "\n".join(p for p in parts if isinstance(p, str) and p)
 
 
+def question_text(tool_input):
+  """問題對話框與計畫確認畫面顯示的文字（問題、標題、選項、計畫）合成一段。
+  選項的 preview 多半是程式碼或版面示意，不檢查"""
+  tool_input = tool_input if isinstance(tool_input, dict) else {}
+  parts = [tool_input.get("plan") or ""]
+  questions = tool_input.get("questions")
+  for q in questions if isinstance(questions, list) else []:
+    if not isinstance(q, dict):
+      continue
+    parts += [q.get("question") or "", q.get("header") or ""]
+    options = q.get("options")
+    for o in options if isinstance(options, list) else []:
+      if isinstance(o, dict):
+        parts += [o.get("label") or "", o.get("description") or ""]
+  return "\n".join(p for p in parts if isinstance(p, str) and p)
+
+
 def describe(text, result, where=""):
   """組出退回訊息中的一行：［類別］（位置）開頭一行（補充）"""
   label, detail = result
@@ -273,6 +337,100 @@ def parse_line(line):
   return entry if isinstance(entry, dict) else None
 
 
+def read_tail(path, size):
+  """讀 transcript 最後 size 位元組，回傳 (項目清單, 是否已讀到檔頭)"""
+  with open(path, "rb") as f:
+    f.seek(0, os.SEEK_END)
+    end = f.tell()
+    start = max(0, end - size)
+    f.seek(start)
+    data = f.read()
+  lines = data.split(b"\n")
+  if start > 0:
+    lines = lines[1:]  # 第一行可能從中間切開
+  return [e for e in (parse_line(line) for line in lines) if e is not None], start == 0
+
+
+def response_key(entry, index):
+  """同一則回應的區塊會拆成多筆項目寫入，共用 message.id；沒有 id 時每筆項目各自算一則"""
+  return (entry.get("message") or {}).get("id") or ("entry", index)
+
+
+def text_before_tool(entries, tool_use_id):
+  """找出 id 為 tool_use_id 的工具呼叫，以及它前面寫給使用者的說明。
+  同一則回應裡常先呼叫別的工具（例如語音）再呼叫這個工具，所以說明以回應為單位收集：
+  工具呼叫之後，到下一則回應開始時才清空。
+  回傳 dict：
+    texts：說明（本文與 updates 顯示的 thinking）
+    bounded：前面有沒有看到分界（使用者發言或上一則回應的工具呼叫），沒有就表示讀到的範圍不夠
+    shared：同一則回應中這次呼叫前已有別的工具呼叫，說明已經算給它
+    previous_same：本回合同名工具上一次呼叫的 id
+  找不到這次工具呼叫時回傳 None。"""
+  texts, bounded, shared, tool_key, last_by_name = [], False, False, None, {}
+  for index, entry in enumerate(entries):
+    if is_user_turn(entry):
+      texts, bounded, shared, tool_key, last_by_name = [], True, False, None, {}
+      continue
+    if entry.get("type") != "assistant":
+      continue
+    key = response_key(entry, index)
+    if tool_key is not None and key != tool_key:
+      # 工具呼叫之後的新回應：前一則回應的說明不再算
+      texts, bounded, shared, tool_key = [], True, False, None
+    for block in (entry.get("message") or {}).get("content") or []:
+      if not isinstance(block, dict):
+        continue
+      kind = block.get("type")
+      if kind == "tool_use":
+        if block.get("id") == tool_use_id:
+          return {"texts": texts, "bounded": bounded, "shared": shared,
+                  "previous_same": last_by_name.get(block.get("name"))}
+        shared, tool_key = True, key
+        last_by_name[block.get("name")] = block.get("id")
+      elif kind == "text":
+        texts.append(block.get("text") or "")
+      elif kind == "thinking" and entry.get("thinkingDisplay") == "updates":
+        texts.append(block.get("thinking") or "")
+  return None
+
+
+def locate_tool(path, tool_use_id, timeout):
+  """從 transcript 尾端找出這次工具呼叫與它前面的本文。
+  PreToolUse 時這次呼叫可能還沒寫入，最多等 timeout 秒。
+  回傳 (text_before_tool 的結果, 讀到的項目清單)；找不到時結果為 None。"""
+  deadline = time.time() + timeout
+  size = max(TAIL_BYTES, 1)
+  while True:
+    entries, whole = read_tail(path, size)
+    found = text_before_tool(entries, tool_use_id)
+    if found is not None and (found["bounded"] or whole):
+      return found, entries
+    if found is not None:
+      size *= 4  # 前文比讀到的範圍長，往前多讀一些
+      continue
+    if time.time() >= deadline:
+      return None, entries
+    time.sleep(0.1)
+
+
+def guard_denied(entries):
+  """回傳被提問檢查退回過的工具呼叫 id"""
+  ids = set()
+  for entry in entries:
+    if entry.get("type") != "user":
+      continue
+    content = (entry.get("message") or {}).get("content")
+    for block in content if isinstance(content, list) else []:
+      if not isinstance(block, dict) or block.get("type") != "tool_result":
+        continue
+      result = block.get("content")
+      if isinstance(result, list):
+        result = "".join(c.get("text") or "" for c in result if isinstance(c, dict))
+      if isinstance(result, str) and GUARD_MARK in result and block.get("tool_use_id"):
+        ids.add(block.get("tool_use_id"))
+  return ids
+
+
 def turn_ended_in_text(entries):
   """本回合最新的 assistant 項目是否以本文結尾"""
   for entry in reversed(entries):
@@ -304,41 +462,106 @@ def find_passages(entries):
   for i, entry in enumerate(entries):
     if is_user_turn(entry):
       start = i + 1
-  # 最終回答＝最後一次工具呼叫之後的本文；每遇到工具呼叫就重新收集
-  final = []
+  # 提問檢查已經退回過的呼叫，前面的說明已要求改寫，不再重複退回
+  denied = guard_denied(entries[start:])
   hits = []
-  for entry in entries[start:]:
+  # 說明以回應為單位收集（同一則回應可能先呼叫語音等工具再呼叫別的工具）。
+  # 後面有工具呼叫的是進度報告，只看有份量的；最後一次工具呼叫之後的是最終回答
+  pending, tools, tool_key = [], [], None
+
+  def flush_mid():
+    if any(t in denied for t in tools):
+      return
+    for text, _ in pending:
+      result = classify_mid(text)
+      if result:
+        hits.append(describe(text, result, "（進度報告）"))
+
+  for index, entry in enumerate(entries[start:], start):
     if entry.get("type") != "assistant":
       continue
+    key = response_key(entry, index)
+    if tool_key is not None and key != tool_key:
+      flush_mid()
+      pending, tools, tool_key = [], [], None
     for block in (entry.get("message") or {}).get("content") or []:
       if not isinstance(block, dict):
         continue
       kind = block.get("type")
       if kind == "tool_use":
-        # 沒成為最終回答的本文是進度報告，只看有份量的
-        for t in final:
-          result = classify_mid(t)
-          if result:
-            hits.append(describe(t, result, "（進度報告）"))
-        final = []
+        tools.append(block.get("id"))
+        tool_key = key
         if is_wrap_up(block.get("name")):
           text = wrap_up_text(block.get("input"))
           result = classify(text)
           if result:
             hits.append(describe(text, result, "（下一步框）"))
       elif kind == "text":
-        final.append(block.get("text") or "")
+        pending.append((block.get("text") or "", False))
       elif kind == "thinking" and entry.get("thinkingDisplay") == "updates":
         # thinkingDisplay 為 updates 時，有內容的 thinking 會以進度報告顯示在畫面上
         text = block.get("thinking") or ""
-        result = classify_mid(text) if text.strip() else None
-        if result:
-          hits.append(describe(text, result, "（進度報告）"))
-  for t in final:
-    result = classify(t)
-    if result:
-      hits.append(describe(t, result))
+        if text.strip():
+          pending.append((text, True))
+  if tools:
+    flush_mid()
+  else:
+    for text, is_thinking in pending:
+      result = classify_mid(text) if is_thinking else classify(text)
+      if result:
+        hits.append(describe(text, result, "（進度報告）" if is_thinking else ""))
   return hits
+
+
+def check_question(data):
+  """提問類工具呼叫前的檢查，回傳不合格項目的描述清單"""
+  hits = []
+  path = data.get("transcript_path")
+  tool_use_id = data.get("tool_use_id")
+  if path and tool_use_id:
+    try:
+      found, entries = locate_tool(path, tool_use_id, WAIT_SECONDS)
+    except OSError:
+      found, entries = None, []
+    if found:
+      # 同名工具上一次呼叫被退回過：改寫後仍不合格也放行，避免無限迴圈
+      if found["previous_same"] and found["previous_same"] in guard_denied(entries):
+        return []
+      for text in found["texts"]:
+        result = classify(text)
+        if result:
+          hits.append(describe(text, result, "（說明）"))
+  text = question_text(data.get("tool_input"))
+  result = classify(text) if text else None
+  if result:
+    where = "（計畫）" if data.get("tool_name") == "ExitPlanMode" else "（問題與選項）"
+    hits.append(describe(text, result, where))
+  return hits
+
+
+def check_preamble(data):
+  """工具呼叫後檢查這次呼叫前面的說明，回傳不合格項目的描述清單"""
+  path = data.get("transcript_path")
+  tool_use_id = data.get("tool_use_id")
+  if not (path and tool_use_id):
+    return []
+  try:
+    found, _ = locate_tool(path, tool_use_id, REMIND_WAIT)
+  except OSError:
+    return []
+  # 同一則回應中前面的工具已經提醒過這段說明
+  if not found or found["shared"]:
+    return []
+  hits = []
+  for text in found["texts"]:
+    result = classify(text)
+    if result:
+      hits.append(describe(text, result))
+  return hits
+
+
+def quote(hits):
+  return "\n".join("- " + h for h in hits[:5])
 
 
 def read_stdin():
@@ -373,15 +596,34 @@ def main():
   if DISABLED:
     return
   data = read_stdin()
-  if data.get("hook_event_name") == "PreToolUse":
-    if is_wrap_up(data.get("tool_name")):
+  event = data.get("hook_event_name")
+  # subagent 的工具呼叫：說明不會直接給使用者看，記錄也不在這個 transcript
+  subagent = bool(data.get("agent_id"))
+  if event == "PreToolUse":
+    name = data.get("tool_name")
+    reason = None
+    if is_wrap_up(name):
       result = classify(wrap_up_text(data.get("tool_input")))
       if result:
-        emit({"hookSpecificOutput": {
-          "hookEventName": "PreToolUse",
-          "permissionDecision": "deny",
-          "permissionDecisionReason": WRAP_UP_REASON.format(label=result[0] + result[1]),
-        }})
+        reason = WRAP_UP_REASON.format(label=result[0] + result[1])
+    elif CHECK_QUESTION and name in QUESTION_TOOLS and not subagent:
+      hits = check_question(data)
+      if hits:
+        reason = QUESTION_REASON.format(quoted=quote(hits))
+    if reason:
+      emit({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+      }})
+    return
+  if event == "PostToolUse":
+    hits = check_preamble(data) if REMIND and not subagent else []
+    if hits:
+      emit({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "additionalContext": REMIND_REASON.format(quoted=quote(hits)),
+      }})
     return
   if data.get("stop_hook_active"):
     return
@@ -406,8 +648,7 @@ def main():
     if line not in hits:
       hits.append(line)
   if hits:
-    quoted = "\n".join("- " + h for h in hits[:5])
-    emit({"decision": "block", "reason": REASON.format(quoted=quoted)})
+    emit({"decision": "block", "reason": REASON.format(quoted=quote(hits))})
 
 
 if __name__ == "__main__":

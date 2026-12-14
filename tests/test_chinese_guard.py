@@ -76,6 +76,38 @@ def wrap_up(recap, ask=None, actions=None):
     {"type": "tool_use", "name": "mcp__ccd_turn__wrap_up", "input": inp}]}}
 
 
+def tool_with_id(tool_id, name="Bash", tool_input=None):
+  return {"type": "assistant", "message": {"role": "assistant", "content": [
+    {"type": "tool_use", "id": tool_id, "name": name, "input": tool_input or {}}]}}
+
+
+def result_of(tool_id, content="ok", is_error=False):
+  return {"type": "user", "message": {"role": "user", "content": [
+    {"type": "tool_result", "tool_use_id": tool_id, "content": content, "is_error": is_error}]}}
+
+
+def ask(question=None, options=None, header="範圍"):
+  return {"questions": [{"question": question or "要先修哪一項？", "header": header, "multiSelect": False,
+                         "options": options or [{"label": "第 1 項", "description": "先修開檔問題"},
+                                                {"label": "第 3 項", "description": "先修按鍵設定"}]}]}
+
+
+def in_msg(msg, *entries):
+  """把項目標成同一則回應（共用 message.id）。真實 transcript 會把一則回應拆成多筆項目寫入"""
+  for e in entries:
+    e["message"]["id"] = msg
+  return list(entries)
+
+
+def speak(tool_id):
+  return tool_with_id(tool_id, "mcp__moemoe_mascot__speak", {"text": "やるよ〜♥"})
+
+
+# PreToolUse 拒絕時，Claude Code 寫進 transcript 的 tool_result（以 claude -p 實測的格式）
+DENIED = ("PreToolUse:AskUserQuestion hook error: " + guard.GUARD_MARK
+          + "使用者會看著這些文字回答，但其中有不是繁體中文的部分")
+
+
 # ---- 執行 hook ----
 
 def write_transcript(entries):
@@ -113,6 +145,29 @@ def run_pre(tool_name, tool_input, env=None):
   return bool(result and result.get("hookSpecificOutput", {}).get("permissionDecision") == "deny")
 
 
+def run_question(entries, tool_id, tool_name="AskUserQuestion", tool_input=None, env=None, path=None,
+                 agent_id=None):
+  """以提問類工具的 PreToolUse 呼叫 hook，回傳 (是否 deny, 退回訊息)"""
+  data = {"hook_event_name": "PreToolUse", "tool_name": tool_name, "tool_use_id": tool_id,
+          "tool_input": tool_input if tool_input is not None else ask(),
+          "transcript_path": path or write_transcript(entries)}
+  if agent_id:
+    data["agent_id"] = agent_id
+  result, _ = call_hook(data, env)
+  out = (result or {}).get("hookSpecificOutput", {})
+  return out.get("permissionDecision") == "deny", out.get("permissionDecisionReason", "")
+
+
+def run_post(entries, tool_id, tool_name="Bash", env=None, agent_id=None):
+  """以 PostToolUse 呼叫 hook，回傳 additionalContext（沒有提醒時為空字串）"""
+  data = {"hook_event_name": "PostToolUse", "tool_name": tool_name, "tool_use_id": tool_id,
+          "tool_input": {}, "tool_response": {}, "transcript_path": write_transcript(entries)}
+  if agent_id:
+    data["agent_id"] = agent_id
+  result, _ = call_hook(data, env)
+  return (result or {}).get("hookSpecificOutput", {}).get("additionalContext", "")
+
+
 # ---- 測試文字 ----
 
 EN = "The build finished successfully and all tests passed, so I will publish the page now."
@@ -121,6 +176,10 @@ SC = "构建已经通过，测试也全部成功，现在就发布这个页面�
 JP = "ビルドが通り、テストもすべて成功したので、ページを公開します。"
 EN_MID = ("I have finished reading the configuration files.\n"
           "Next I will update the build script, run the tests again, and report the results once everything passes.")
+EN_TABLE = ("All four investigations are back. Consolidated picture:\n\n"
+            "| # | Problem | Root cause | Status |\n|---|---|---|---|\n"
+            "| 3 | No switch to next book | The viewer never reads the folder list | Fix ready |\n"
+            "| 4 | Hardware keys are not saved | Empty key lists serialize as an empty string | Needs a test |")
 EN_ONE_LINE = "Register the page in the index after the existing entry, then publish it and check the build log."
 ZH_MID = "設定檔讀完了。\n接下來修正建置腳本，再重跑一次測試。"
 SC_MID = "配置文件读完了。\n接下来修改构建脚本，再重新运行一次测试。"
@@ -150,6 +209,9 @@ def unit_cases():
     ("wrap_up_text：按鈕以 JSON 字串傳入也讀得到", EN in guard.wrap_up_text(
       {"recap": ZH, "actions": json.dumps([{"label": "Go", "message": EN}])})),
     ("Transcript：結尾沒有換行也讀得到最後一筆", transcript_without_newline()),
+    ("question_text：讀問題、標題、選項與計畫，不讀 preview", question_text_case()),
+    ("read_tail：從中間切開時丟掉不完整的第一行", read_tail_case()),
+    ("text_before_tool：只取這次呼叫前、上一次呼叫後的本文", text_before_tool_case()),
   ]
 
 
@@ -161,6 +223,34 @@ def run_flag_off(name):
           "sys.exit(0 if m.classify(sys.argv[2]) is None else 1)")
   env = {**BASE_ENV, name: "0", "PYTHONUTF8": "1"}
   return subprocess.run([sys.executable, "-c", code, str(HOOK), text], env=env, timeout=30).returncode == 0
+
+
+def question_text_case():
+  text = guard.question_text(ask("Which one first?", [{"label": "Item 1", "description": "Fix it",
+                                                        "preview": "这个预览不检查"}], header="Scope"))
+  plan = guard.question_text({"plan": EN})
+  return all(w in text for w in ("Which one first?", "Item 1", "Fix it", "Scope")) and "预览" not in text and plan == EN
+
+
+def read_tail_case():
+  path = write_transcript([user("a" * 300), assistant(EN), assistant(ZH)])
+  entries, whole = guard.read_tail(path, 200)
+  full, whole_full = guard.read_tail(path, 1 << 20)
+  return not whole and len(entries) == 1 and whole_full and len(full) == 3
+
+
+def text_before_tool_case():
+  entries = [user("a"), assistant(SC), tool_with_id("t1"), result_of("t1"), assistant(EN), thinking(ZH_MID),
+             tool_with_id("t2"), result_of("t2")]
+  found = guard.text_before_tool(entries, "t2")
+  # 同一則回應：說明 → 語音 → 提問，說明要算給提問，且標成已被語音用過
+  grouped = [user("a")] + in_msg("m1", assistant(EN), speak("s1")) + [result_of("s1")] + in_msg(
+    "m1", tool_with_id("q1", "AskUserQuestion"))
+  q = guard.text_before_tool(grouped, "q1")
+  first = guard.text_before_tool(grouped, "s1")
+  return (found["texts"] == [EN, ZH_MID] and found["bounded"] and not found["shared"]
+          and guard.text_before_tool(entries, "t9") is None
+          and q["texts"] == [EN] and q["shared"] and first["texts"] == [EN] and not first["shared"])
 
 
 def transcript_without_newline():
@@ -216,7 +306,149 @@ STOP_CASES = [
     tool_result(), assistant(ZH)], False),
   ("寫入檔案的簡體內容不檢查", [user("發布"), tool_call("Write", {"file_path": "a.txt", "content": SC * 3}),
     tool_result(), assistant(ZH)], False),
+  # 提問前的說明：沒被提問檢查退回過（例如沒裝 PreToolUse）就照常退回；退回過就不再重複
+  ("提問前的多行英文說明沒被擋過就退回", [user("要修哪些？"), assistant(EN_TABLE),
+    tool_with_id("q1", "AskUserQuestion"), result_of("q1", "選第 1 項"), assistant(ZH)], True),
+  ("提問前的英文說明已被提問檢查退回過就放行", [user("要修哪些？"), assistant(EN_TABLE),
+    tool_with_id("q1", "AskUserQuestion"), result_of("q1", DENIED, True), assistant(ZH),
+    tool_with_id("q2", "AskUserQuestion"), result_of("q2", "選第 1 項"), assistant(ZH)], False),
+  ("tool_result 內容是區塊清單也認得出退回過", [user("要修哪些？"), assistant(EN_TABLE),
+    tool_with_id("q1", "AskUserQuestion"), result_of("q1", [{"type": "text", "text": DENIED}], True),
+    assistant(ZH)], False),
+  ("夾著語音工具的提問被退回過，前面的說明就放行", [user("要修哪些？")]
+    + in_msg("m1", assistant(EN_TABLE), speak("s1")) + [result_of("s1")]
+    + in_msg("m1", tool_with_id("q1", "AskUserQuestion")) + [result_of("q1", DENIED, True)]
+    + in_msg("m2", assistant(ZH), tool_with_id("q2", "AskUserQuestion")) + [result_of("q2", "選第 1 項")]
+    + [assistant(ZH)], False),
+  ("同一則回應：多行英文說明 → 語音 → Bash，沒被擋過就退回", [user("修")]
+    + in_msg("m1", assistant(EN_MID), speak("s1")) + [result_of("s1")]
+    + in_msg("m1", tool_with_id("t1")) + [result_of("t1"), assistant(ZH)], True),
+  ("同一則回應：繁中說明 → 語音 → Bash，最終回答英文就退回", [user("修")]
+    + in_msg("m1", assistant(ZH), speak("s1")) + [result_of("s1")]
+    + in_msg("m1", tool_with_id("t1")) + [result_of("t1"), assistant(EN)], True),
 ]
+
+
+def question_late_write_case():
+  """PreToolUse 時這次呼叫還沒寫入 transcript，也要等到再判定"""
+  path = write_transcript([user("要修哪些？"), assistant(EN_TABLE)])
+  late = json.dumps(tool_with_id("q1", "AskUserQuestion", ask()), ensure_ascii=False) + "\n"
+
+  def append():
+    with open(path, "a", encoding="utf-8") as f:
+      f.write(late)
+  threading.Timer(0.5, append).start()
+  return run_question(None, "q1", path=path)[0]
+
+
+def question_reason_case():
+  denied, reason = run_question([user("要修哪些？"), assistant(EN_TABLE),
+                                 tool_with_id("q1", "AskUserQuestion")], "q1")
+  return (denied and reason.startswith(guard.GUARD_MARK) and "［英文］（說明）All four investigations" in reason
+          and "整則共" in reason and "維持原本的語言" in reason)
+
+
+def question_tail_case():
+  """前文比讀取的尾端長時，會往前多讀，仍能判定"""
+  entries = [user("要修哪些？"), assistant(EN_TABLE)] + [assistant(ZH) for _ in range(30)] + [
+    tool_with_id("q1", "AskUserQuestion")]
+  return run_question(entries, "q1", env={"CHINESE_GUARD_TAIL_BYTES": "300"})[0]
+
+
+QUESTION_CASES = [
+  ("提問前的英文說明 deny", [user("要修哪些？"), assistant(EN_TABLE), tool_with_id("q1", "AskUserQuestion")],
+   "q1", {}, True),
+  ("提問前的單行英文說明也 deny", [user("要修哪些？"), assistant(EN_ONE_LINE),
+   tool_with_id("q1", "AskUserQuestion")], "q1", {}, True),
+  ("提問前是 updates 的英文 thinking 就 deny", [user("要修哪些？"), thinking(EN_MID),
+   tool_with_id("q1", "AskUserQuestion")], "q1", {}, True),
+  ("提問前是簡體說明就 deny", [user("要修哪些？"), assistant(SC), tool_with_id("q1", "AskUserQuestion")],
+   "q1", {}, True),
+  ("提問前是繁中說明就放行", [user("要修哪些？"), assistant(ZH), tool_with_id("q1", "AskUserQuestion")],
+   "q1", {}, False),
+  ("問題與選項是英文就 deny", [user("要修哪些？"), assistant(ZH), tool_with_id("q1", "AskUserQuestion")],
+   "q1", {"input": ask("Which of these should I fix first?", [
+     {"label": "Item 1", "description": "Fix the file-open crash first"},
+     {"label": "Item 3", "description": "Fix the hardware key settings first"}])}, True),
+  ("選項 preview 的英文程式碼不檢查", [user("要修哪些？"), assistant(ZH), tool_with_id("q1", "AskUserQuestion")],
+   "q1", {"input": ask(options=[{"label": "方案 A", "description": "沿用現有的寫法",
+                                 "preview": "```dart\n" + EN + "\n```\n" + EN}])}, False),
+  ("ExitPlanMode 的英文計畫 deny", [user("規劃"), assistant(ZH), tool_with_id("q1", "ExitPlanMode")],
+   "q1", {"tool": "ExitPlanMode", "input": {"plan": EN_MID}}, True),
+  ("更早的工具前的英文不算", [user("要修哪些？"), assistant(EN_TABLE), tool_with_id("t1"), result_of("t1"),
+   assistant(ZH), tool_with_id("q1", "AskUserQuestion")], "q1", {}, False),
+  ("上一回合的英文不算", [user("a"), assistant(EN_TABLE), user("要修哪些？"),
+   tool_with_id("q1", "AskUserQuestion")], "q1", {}, False),
+  ("剛被退回過又呼叫就放行（避免無限迴圈）", [user("要修哪些？"), assistant(EN_TABLE),
+   tool_with_id("q1", "AskUserQuestion"), result_of("q1", DENIED, True), assistant(EN),
+   tool_with_id("q2", "AskUserQuestion")], "q2", {}, False),
+  ("前一次是被別的原因拒絕就照常檢查", [user("要修哪些？"), tool_with_id("q1", "AskUserQuestion"),
+   result_of("q1", "User rejected the question", True), assistant(EN),
+   tool_with_id("q2", "AskUserQuestion")], "q2", {}, True),
+  ("CHINESE_GUARD_CHECK_QUESTION=0 時不檢查", [user("要修哪些？"), assistant(EN_TABLE),
+   tool_with_id("q1", "AskUserQuestion")], "q1", {"env": {"CHINESE_GUARD_CHECK_QUESTION": "0"}}, False),
+  ("沒有 tool_use_id 時只檢查問題內容", [user("要修哪些？"), assistant(EN_TABLE),
+   tool_with_id("q1", "AskUserQuestion")], None, {}, False),
+  # 真實的順序：同一則回應裡先寫說明、呼叫語音，再提問
+  ("說明與提問之間夾著語音工具也 deny", [user("要修哪些？")] + in_msg("m1", assistant(EN_TABLE), speak("s1"))
+   + [result_of("s1")] + in_msg("m1", tool_with_id("q1", "AskUserQuestion")), "q1", {}, True),
+  ("夾著語音工具時，被退回後再呼叫就放行", [user("要修哪些？")]
+   + in_msg("m1", assistant(EN_TABLE), speak("s1")) + [result_of("s1")]
+   + in_msg("m1", tool_with_id("q1", "AskUserQuestion")) + [result_of("q1", DENIED, True)]
+   + in_msg("m2", assistant(EN), speak("s2")) + [result_of("s2")]
+   + in_msg("m2", tool_with_id("q2", "AskUserQuestion")), "q2", {}, False),
+  ("上一則回應的說明不算", [user("要修哪些？")] + in_msg("m1", assistant(EN_TABLE), speak("s1"))
+   + [result_of("s1")] + in_msg("m2", assistant(ZH), tool_with_id("q1", "AskUserQuestion")), "q1", {}, False),
+  ("subagent 的呼叫不檢查", [user("要修哪些？"), assistant(EN_TABLE), tool_with_id("q1", "AskUserQuestion")],
+   "q1", {"agent": "a1"}, False),
+]
+
+
+def question_case(case):
+  name, entries, tool_id, opts, expect = case
+  return run_question(entries, tool_id, opts.get("tool", "AskUserQuestion"), opts.get("input"),
+                      opts.get("env"), agent_id=opts.get("agent"))[0] == expect
+
+
+POST_CASES = [
+  ("單行英文前言就提醒", [user("修"), assistant(EN_ONE_LINE), tool_with_id("t1")], "t1", {}, "英文"),
+  ("updates 的英文 thinking 也提醒", [user("修"), thinking(EN_MID), tool_with_id("t1")], "t1", {}, "英文"),
+  ("簡體前言就提醒", [user("修"), assistant(SC), tool_with_id("t1")], "t1", {}, "簡體字"),
+  ("繁中前言不提醒", [user("修"), assistant(ZH), tool_with_id("t1")], "t1", {}, ""),
+  ("很短的英文前言不提醒", [user("修"), assistant("Now BC50."), tool_with_id("t1")], "t1", {}, ""),
+  ("更早的工具前的英文不算", [user("修"), assistant(EN_ONE_LINE), tool_with_id("t1"), result_of("t1"),
+   tool_with_id("t2")], "t2", {}, ""),
+  ("同一則訊息的第二個工具不重複提醒", [user("修"), assistant(EN_ONE_LINE), tool_with_id("t1"),
+   tool_with_id("t2")], "t2", {}, ""),
+  ("找不到這次呼叫就不提醒", [user("修"), assistant(EN_ONE_LINE), tool_with_id("t1")], "t9", {}, ""),
+  ("CHINESE_GUARD_REMIND=0 時不提醒", [user("修"), assistant(EN_ONE_LINE), tool_with_id("t1")], "t1",
+   {"env": {"CHINESE_GUARD_REMIND": "0"}}, ""),
+  ("同一則回應：說明後先呼叫語音，語音那次就提醒",
+   [user("修")] + in_msg("m1", assistant(EN_ONE_LINE), speak("s1")), "s1", {}, "英文"),
+  ("同一則回應：語音之後的工具不重複提醒", [user("修")] + in_msg("m1", assistant(EN_ONE_LINE), speak("s1"))
+   + [result_of("s1")] + in_msg("m1", tool_with_id("t1")), "t1", {}, ""),
+  ("subagent 的工具呼叫不提醒", [user("修"), assistant(EN_ONE_LINE), tool_with_id("t1")], "t1",
+   {"agent": "a1"}, ""),
+]
+
+
+def post_case(case):
+  name, entries, tool_id, opts, expect = case
+  context = run_post(entries, tool_id, env=opts.get("env"), agent_id=opts.get("agent"))
+  if not expect:
+    return context == ""
+  return ("［" + expect + "］") in context and "不必重寫" in context and "維持原本的語言" in context
+
+
+def post_ascii_case():
+  data = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "t1",
+          "transcript_path": write_transcript([user("修"), assistant(SC), tool_with_id("t1")])}
+  _, raw = call_hook(data)
+  try:
+    raw.decode("ascii")
+  except UnicodeDecodeError:
+    return False
+  return b"additionalContext" in raw
 
 
 def stop_case(case):
@@ -332,7 +564,13 @@ HOOK_CASES = (
     ("PreToolUse：CHINESE_GUARD_CHECK_WRAP_UP=0 時下一步框也不檢查", lambda: not run_pre(
       "mcp__ccd_turn__wrap_up", {"recap": EN}, env={"CHINESE_GUARD_CHECK_WRAP_UP": "0"})),
     ("PreToolUse：退回訊息要求工具參數維持原語言", wrap_up_reason_case),
+    ("提問：這次呼叫晚寫入 transcript 也會等到並 deny", question_late_write_case),
+    ("提問：退回訊息帶標記、列出說明並要求工具參數維持原語言", question_reason_case),
+    ("提問：前文超出讀取的尾端時往前多讀", question_tail_case),
+    ("提醒：輸出為純 ASCII（cp950 安全）", post_ascii_case),
   ]
+  + [("提問：" + c[0], (lambda c=c: question_case(c))) for c in QUESTION_CASES]
+  + [("提醒：" + c[0], (lambda c=c: post_case(c))) for c in POST_CASES]
 )
 
 
